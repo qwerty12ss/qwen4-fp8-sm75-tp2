@@ -1,0 +1,13 @@
+.build/
+runtime
+runs/
+inputs/
+models/
+__pycache__/
+*.pyc
+*.so
+*.log
+*.u8
+*.safetensors
+*.pt
+.env*

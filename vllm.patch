@@ -1,0 +1,1417 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Fused MoE utilities for Humming."""
+@@ -176,6 +177,28 @@
+             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+             gemm_type=self.humming_gemm_type(),
+         )
++        import os
++        tile=int(os.getenv("HYBRID_TILE","0"))
++        if tile:
++            assert tile in (32,48) and self.compute_config["gemm_type"]=="indexed"
++            assert not self.compute_config["use_f16_accum"]
++            def resize(tuning):
++                recipe=next(c for _,_,c in reversed(tuning) if c['block_shape'][0]==tile)
++                assert not recipe.get('use_f16_accum',False)
++                return [(lo,hi,dict(recipe) if lo<32768<=hi else c) for lo,hi,c in tuning]
++            self.w13_tuning_config=resize(self.w13_tuning_config)
++            self.w2_tuning_config=resize(self.w2_tuning_config)
++        schedule=os.getenv("HYBRID_STREAM","")
++        if schedule:
++            assert schedule in ("decode","prefill","both")
++            assert self.compute_config["gemm_type"]=="indexed" and not self.compute_config["use_f16_accum"]
++            # Decode uses 8 rows * 8 selected experts. Keep FP32 accumulation,
++            # reduce each projection within one CTA to avoid split-K roundoff.
++            def choose(lo,hi,c):
++                if (lo<64<=hi and schedule in ("decode","both")) or (hi>1840 and schedule in ("prefill","both")):
++                    return {**c,"use_stream_k":False}
++                return c
++            self.w13_tuning_config=[(lo,hi,choose(lo,hi,c)) for lo,hi,c in self.w13_tuning_config]
+         self.compute_config_str = json.dumps(self.compute_config)
+         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
+         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
+@@ -270,7 +293,7 @@
+             self.humming_configs[sublayer_name],
+             inputs=inputs,
+             weight=weight,
+-            weight_scale=getattr(self.quant_config, f"w{index}_scale"),
++            weight_scale=(self._stage_scales[index-1] if getattr(self, "_stage_scales", None) is not None else getattr(self.quant_config, f"w{index}_scale")),
+             zero_point=getattr(self.quant_config, f"w{index}_zp"),
+             bias=getattr(self.quant_config, f"w{index}_bias"),
+             weight_scale_2=getattr(self.quant_config, f"g{index}_alphas"),
+@@ -693,6 +716,7 @@
+         topk_ids: torch.Tensor,
+         expert_map: torch.Tensor | None,
+         expert_tokens_meta: mk.ExpertTokensMetadata | None,
++        filter_map: torch.Tensor | None = None,
+     ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
+         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+ 
+@@ -747,7 +771,7 @@
+                 topk_ids=topk_ids,
+                 block_size=moe_block_size,
+                 num_experts=self.global_num_experts,
+-                expert_map=expert_map,
++                expert_map=(filter_map if filter_map is not None else expert_map),
+                 ignore_invalid_experts=True,
+                 return_scatter_idx=use_scatter,
+             )
+@@ -779,7 +803,7 @@
+                 topk_ids=topk_ids,
+                 block_size=w2_block_size,
+                 num_experts=self.global_num_experts,
+-                expert_map=expert_map,
++                expert_map=(filter_map if filter_map is not None else expert_map),
+                 ignore_invalid_experts=True,
+             )
+             moe_kwargs2.update(
+@@ -829,11 +853,34 @@
+         )
+         buffers["output"] = output
+ 
++        import k7_routes
++        if (k7_routes.tag is not None and topk_ids.shape[0] == 1024
++                and k7_routes.pool is not None and k7_routes.pool.stage is not None
++                and not k7_routes.check_projection.checking):
++            layer = k7_routes.MAP[w1.data_ptr()]
++            if layer in k7_routes.pool.stage.host:
++                assert expert_map is None and a1q_scale is None
++                return k7_routes.pool.stage.run(layer, self, hidden_states, topk_ids,
++                    topk_weights, buffers, activation, w1, w2, output, expert_tokens_meta)
++        helper=None
++        if (topk_ids.shape[0]==8 and k7_routes.pool is not None
++                and k7_routes.pool.helper and not k7_routes.check_projection.checking
++                and k7_routes.MAP.get(w1.data_ptr())==0):
++            helper=k7_routes.pool.helper
++            k7_routes.pool.current_input=hidden_states
++        cache_result = k7_routes.record(self, w1, w2, topk_ids)
++        cache_layer = None
++        if cache_result is not None:
++            assert expert_map is None, "This cache is TP-only"
++            cache_layer, w1, w2 = cache_result
+         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
+             topk_ids=topk_ids,
+             expert_map=expert_map,
+             expert_tokens_meta=expert_tokens_meta,
+-        )
++            filter_map=helper.filter if helper else None,
++        )
++        if cache_layer is not None:
++            k7_routes.pool.align(cache_layer, moe_kwargs1, moe_kwargs2)
+ 
+         inputs, input_scale, input_scale_2 = self.process_input(
+             "w13",
+@@ -872,6 +919,9 @@
+             **moe_kwargs2,
+         )
+ 
++        if cache_layer is not None and cache_layer>=40:
++            k7_routes.pool.hot.after(cache_layer-40)
++        if helper:helper.join(buffers["down_output"])
+         # expert_map masks any non-local id; num_valid_tokens bounds the
+         # persistent kernel to the real token rows [0, num_recv) so the padding
+         # tail is never iterated (CUDA-graph-safe device scalar).
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """A layer that compute logits from hidden_stats."""
+@@ -289,7 +290,23 @@
+                 "non-positive logit scaling factors."
+             )
+ 
+-        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
++        # This flag is set exclusively on DFlash2's candidate processor.
++        span = getattr(self,"_q4_draft_shortlist",0)
++        skipped = 0
++        if span:
++            assert lm_head.tp_size==2 and tuple(lm_head.weight.shape)==(124160,2048)
++            assert embedding_bias is None and lm_head.weight.dtype==hidden_states.dtype==torch.float16
++            assert self.head_dtype in (None,hidden_states.dtype) and not return_log_probs
++            assert not lm_head.shard_indices.num_org_vocab_padding and self.org_vocab_size==248320
++            if lm_head.shard_indices.org_vocab_start_index==0:
++                weight=lm_head.weight[:span]
++            else:
++                # Keep Cyrillic and special IDs. Both ranks still verify the full vocabulary.
++                skipped=124160-span-2560
++                weight=lm_head.weight[skipped:]
++            logits = F.linear(hidden_states,weight)
++        else:
++            logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+         if return_log_probs:
+             if self.soft_cap is not None:
+                 logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+@@ -309,7 +326,7 @@
+ 
+         values, ids = _topk(logits, k)
+         # Convert shard-local indices to global vocab indices.
+-        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
++        ids = ids.to(torch.int64) + (lm_head.shard_indices.org_vocab_start_index + skipped)
+ 
+         if lm_head.tp_size > 1:
+             values = tensor_model_parallel_all_gather(values, dim=-1)
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -775,6 +776,7 @@
+     conv_state_ptr,
+     conv_state_indices_ptr,
+     num_accepted_tokens_ptr,
++    branch,
+     query_start_loc_ptr,  # (batch + 1)
+     o_ptr,  # (batch, dim, seqlen)
+     # Matrix dimensions
+@@ -950,6 +952,10 @@
+     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
+     tl.store(conv_state_ptrs_target, new_conv_state, mask)
+ 
++    if branch is not None:
++        original_col0=col0
++        tl.debug_barrier()
++
+     # STEP 3: init accumulator
+     if HAS_BIAS:
+         bias = bias_ptr + idx_feats
+@@ -995,6 +1001,15 @@
+ 
+     for idx_token in tl.range(seqlen):
+         acc = acc_preload
++        if branch is not None:
++            # old rows before the root, then one row per node in the new state.
++            depth=tl.load(branch+idx_token*16+9)
++            a0=tl.load(branch+idx_token*16+tl.maximum(0,depth-3))
++            a1=tl.load(branch+idx_token*16+tl.maximum(0,depth-2))
++            a2=tl.load(branch+idx_token*16+tl.maximum(0,depth-1))
++            col0=tl.where(depth==0,original_col0,tl.load(conv_states_base+tl.where(depth<3,tl.maximum(0,depth-1),2+a0)*stride_conv_state_tok,mask_w,0.0))
++            col1=tl.load(conv_states_base+tl.where(depth<2,depth,2+a1)*stride_conv_state_tok,mask_w,0.0)
++            col2=tl.load(conv_states_base+tl.where(depth<1,1,2+a2)*stride_conv_state_tok,mask_w,0.0)
+ 
+         matrix_w = w_col0
+         matrix_x = col0
+@@ -1248,6 +1263,12 @@
+             triton.cdiv(dim, META["BLOCK_N"]),
+         )
+ 
++    import wide
++    branch=None
++    if num_accepted_tokens is not None and wide.active(x.shape[0]):
++        assert width==4 and batch==1 and query_start_loc is not None
++        wide.history(conv_state,conv_state_indices,2)
++        branch=wide.tree
+     _causal_conv1d_update_kernel[grid](
+         # Pointers to matrices
+         x,
+@@ -1256,6 +1277,7 @@
+         conv_state,
+         conv_state_indices,
+         num_accepted_tokens,
++        branch,
+         query_start_loc,
+         out,
+         # Matrix dimensions
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -366,10 +367,15 @@
+         # distilled the other way has to say so here.
+         is_neox_style = getattr(config, "is_neox_style", True)
+ 
++        rope_positions = config.max_position_embeddings
++        if get_current_vllm_config().additional_config.get("q4_window_rope", False):
++            from vllm.models.qwen4_exp.nvidia.qsa import _q4_window_positions
++
++            rope_positions = _q4_window_positions(get_current_vllm_config(), config)
+         self.self_attn = DFlashQwen3Attention(
+             hidden_size=self.hidden_size,
+             num_heads=config.num_attention_heads,
+-            max_position=config.max_position_embeddings,
++            max_position=rope_positions,
+             num_kv_heads=config.num_key_value_heads,
+             rms_norm_eps=config.rms_norm_eps,
+             attention_bias=getattr(config, "attention_bias", False),
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -9,6 +10,7 @@
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig
+ from vllm.distributed import (
++    get_tp_group,
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
+     tensor_model_parallel_all_reduce,
+@@ -551,6 +553,7 @@
+         # Keep the original Triton dot path for ranks that cannot be sharded
+         # into full tensor-core fragments.
+         self.shard_codebooks = shard_codebooks and tp_size > 1 and rank % (16 * tp_size) == 0
++        self.tp2_selector = self.shard_codebooks and tp_size == 2
+         self.local_rank_width = rank // tp_size if self.shard_codebooks else rank
+         self.feature_offset = (
+             get_tensor_model_parallel_rank() * self.local_rank_width
+@@ -608,7 +611,17 @@
+                 anchor_token_ids,
+                 False,
+             )
+-            edges = tensor_model_parallel_all_reduce(partial_edges)
++            if self.tp2_selector:
++                # Registering the custom AR graph buffer fails with expandable
++                # segments on SM75. Only these FP32 edge scores need NCCL.
++                group = get_tp_group()
++                comm = getattr(group.device_communicator, "pynccl_comm", None)
++                edges = comm.all_reduce(partial_edges) if comm is not None else None
++                if edges is None:
++                    edges = partial_edges.clone()
++                    torch.distributed.all_reduce(edges, group=group.device_group)
++            else:
++                edges = tensor_model_parallel_all_reduce(partial_edges)
+             scores = unary_logits.float().unsqueeze(-2) + edges
+         else:
+             scores = _score_edges(
+@@ -661,11 +674,23 @@
+                 hidden_size=self.config.hidden_size,
+                 vocab_size=self.config.vocab_size,
+                 rank=int(draft_config["selector_rank"]),
+-                top_k=int(draft_config["selector_top_k"]),
++                top_k=int(__import__("os").getenv("HYBRID_KTOP",str(draft_config["selector_top_k"]))),
+                 params_dtype=vllm_config.model_config.dtype,
+                 prefix=maybe_prefix(prefix, "candidate_selector"),
+-                shard_codebooks=vllm_config.model_config.architecture == "Qwen4ExpForConditionalGeneration"
+-                and vllm_config.parallel_config.tensor_parallel_size == 8,
++                shard_codebooks=(
++                    (
++                        vllm_config.model_config.architecture == "Qwen4ExpForConditionalGeneration"
++                        and vllm_config.parallel_config.tensor_parallel_size == 8
++                    )
++                    or (
++                        vllm_config.model_config.architecture in (
++                            "Qwen4ExpForConditionalGeneration",
++                            "Qwen4MoeForConditionalGeneration",
++                        )
++                        and vllm_config.parallel_config.tensor_parallel_size == 2
++                        and vllm_config.additional_config.get("q4_selector_tp2", False)
++                    )
++                ),
+             )
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+@@ -722,6 +747,12 @@
+         )
+         if target.hf_config.model_type == "inkling2_loop":
+             self.candidate_logits_processor.head_dtype = target.head_dtype
++        import os
++        limit = int(os.getenv("HYBRID_VOCAB","0"))
++        if limit:
++            assert limit in (81920,90112,98304) and target.get_vocab_size()==248320
++            self.candidate_logits_processor._q4_draft_shortlist=limit
++            print("K7 proposal-only shortlist",limit,flush=True)
+ 
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+--- a/vllm/models/qwen4_exp/common/ops/ple.py
++++ b/vllm/models/qwen4_exp/common/ops/ple.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Fused Qwen4Exp PLE kernels.
+@@ -25,6 +26,7 @@
+     input_ids_ptr,
+     qsl_ptr,
+     ctx_ptr,
++    branch,
+     multipliers_ptr,
+     sizes_ptr,
+     offsets_ptr,
+@@ -60,6 +62,8 @@
+     req = tl.minimum(p_lo - 1, num_reqs - 1).to(tl.int64)
+     request_start = tl.load(qsl_ptr + req, mask=token_mask, other=0)
+     chunk_pos = token_offsets - request_start
++    if branch is not None:
++        chunk_pos=tl.load(branch+token_offsets*16+9,token_mask,0)
+ 
+     # Initialize every head with the current-token term.
+     current_token = tl.load(input_ids_ptr + token_offsets, mask=token_mask, other=0).to(
+@@ -78,8 +82,11 @@
+     for shift in tl.static_range(1, NGRAM_CONTEXT_LEN + 1):
+         in_step = chunk_pos >= shift
+         ctx_col = NGRAM_CONTEXT_LEN - shift + chunk_pos
++        source=token_offsets-shift
++        if branch is not None:
++            source=tl.load(branch+token_offsets*16+chunk_pos-shift,token_mask & in_step,0)
+         step_token = tl.load(
+-            input_ids_ptr + token_offsets - shift,
++            input_ids_ptr + source,
+             mask=token_mask & in_step,
+             other=0,
+         )
+@@ -129,10 +136,12 @@
+     ctx_len = ngram_context.shape[1]
+     BLOCK_T = 8
+     launch_pdl = current_platform.is_arch_support_pdl()
++    import wide
+     _ple_ngram_ids_kernel[(triton.cdiv(num_tokens, BLOCK_T),)](
+         input_ids,
+         query_start_loc,
+         ngram_context,
++        wide.tree if wide.active(num_tokens) else None,
+         layer_multipliers,
+         ngram_heads_vocab_sizes,
+         ngram_heads_offsets,
+@@ -288,6 +297,7 @@
+     w_ptr,
+     residual_ptr,
+     outer_residual_ptr,
++    branch,
+     state_idx_ptr,
+     qsl_ptr,
+     num_acc_ptr,
+@@ -372,6 +382,8 @@
+ 
+     # state[sid, w, c] may be a strided view into a shared pool.
+     base_state = state_ptr + sid_safe * state_bs
++    if branch is not None:
++        j=tl.load(branch+t*16+9)
+     acc = tl.zeros([BLOCK_C], tl.float32)
+     for k in tl.static_range(0, KERNEL_SIZE):
+         h = j + DILATION * k
+@@ -382,6 +394,8 @@
+             other=0.0,
+         )
+         input_t = q_start + h - STATE_LEN
++        if branch is not None:
++            input_t=tl.load(branch+t*16+h-STATE_LEN,mask=~from_state,other=0)
+         input_t = tl.load(
+             token_idx_ptr + input_t,
+             mask=has_token_map & out_ok & (~from_state),
+@@ -601,12 +615,19 @@
+ 
+     # Constexpr flags eliminate accesses to optional None arguments. Without a
+     # token map, state_indices is an unused but device-resident placeholder.
++    import wide
++    branch=None
++    if mode=="spec" and wide.active(T):
++        assert num_reqs==1
++        branch=wide.tree
++        wide.history(conv_state,state_indices,state_len-1)
+     _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
+         inputs,
+         conv_state,
+         conv_weights,
+         residual,
+         outer_residual,
++        branch,
+         state_indices,
+         query_start_loc,
+         num_accepted_tokens,
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """HyperConnection (Gated Residual) utilities — NVIDIA model variant.
+@@ -174,7 +175,14 @@
+             and isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         ):
+             return hc_up_gate_mix(lowrank, xn, self.input_mix_weight_up.weight)
+-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
++        gate=None
++        if lowrank.shape[0]>=512:
++            import os
++            if os.getenv('HYBRID_SPARE')=='1' and isinstance(self.input_mix_weight_up,ReplicatedLinear):
++                import spare75
++                gate=spare75.gate(lowrank,self.input_mix_weight_up.weight)
++        if gate is None:
++            gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+ 
+     def mix(
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+@@ -694,6 +695,10 @@
+             hidden_states = intermediate_tensors["hidden_states"]
+ 
+         full_num_tokens = positions.shape[-1]
++        if os.getenv("HYBRID_TREE")=="1" and full_num_tokens==8:
++            import wide
++            wide.start()
++            positions=positions[..., :1]+wide.tree[:,9].to(positions.dtype)
+         dflash_boundaries = getattr(self, "_dflash_aux_boundaries", ())
+         dflash_next_mix = getattr(self, "_dflash_next_mix", False)
+         aux_hidden_states: list[torch.Tensor] = []
+@@ -1094,6 +1099,9 @@
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    def compute_greedy_token_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
++
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+         return self.model._mtp_hidden_buffer
+ 
+@@ -1136,6 +1144,9 @@
+ 
+     requires_raw_input_tokens = True
+     supports_eagle3 = True
++
++    def compute_greedy_token_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.language_model.compute_greedy_token_ids(hidden_states)
+ 
+     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+         decoder = self.language_model.model
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Triton kernels for Qwen4Exp QSA sparse attention and cache updates."""
+@@ -15,6 +16,8 @@
+ )
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
++
++_SM75_VERIFY_SPLITS = 16
+ 
+ from .qsa_nvfp4 import load_nvfp4
+ 
+@@ -401,6 +404,7 @@
+     query_start_loc_ptr,
+     logical_positions_ptr,
+     compressed_slots_ptr,
++    branch,
+     pooled_ptr,
+     first_positions_ptr,
+     stride_raw_row,
+@@ -441,6 +445,9 @@
+         query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0
+     )
+     chunk_start_position = end_position - (row - query_row_start)
++    if branch is not None:
++        end_position=chunk_start_position+tl.load(branch+row*16+9)
++        compressed_slot=0
+     compressor_state_block = tl.load(
+         compressor_state_table_ptr + safe_request * stride_compressor_state_table_req,
+         mask=valid_request,
+@@ -465,6 +472,8 @@
+         position = end_position - (COMPRESS_RATIO - 1 - group_offset)
+         use_raw = position >= chunk_start_position
+         raw_row = query_row_start + position - chunk_start_position
++        if branch is not None:
++            raw_row=tl.load(branch+row*16+raw_row,mask=use_raw,other=0)
+         raw_values = tl.load(
+             raw_keys_ptr + raw_row * stride_raw_row + dims * stride_raw_dim,
+             mask=valid_row
+@@ -500,6 +509,8 @@
+     if LOAD_ROPE_POSITIONS:
+         first_from_raw = first_position >= chunk_start_position
+         raw_first_row = query_row_start + first_position - chunk_start_position
++        if branch is not None:
++            raw_first_row=tl.load(branch+row*16+raw_first_row,mask=first_from_raw,other=0)
+         raw_position_values = tl.load(
+             raw_positions_ptr
+             + raw_first_row * stride_raw_positions_row
+@@ -777,6 +788,27 @@
+         q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8 or nvfp4
+     )
+ 
++    # Fixed K7 verification block for one sequence on a TP2 rank, FP8 KV.
++    graph_verify = (
++        not use_prefill_config
++        and os.environ.get("VLLM_SM75_QSA_GRAPH_VERIFY") == "1"
++        and os.environ.get("VLLM_SM75_QSA_ATTN_CUDA") == "1"
++        and _is_sm75()
++        and q.dtype == torch.float16
++        and q.shape == (8, 8, 256)
++        and selection_width == 2051
++        and k_cache.shape[2] == 1
++        and block_table.shape[0] == 1
++        and k_cache.dtype == torch.uint8 and not nvfp4
++        and not return_lse
++    )
++    if graph_verify:
++        from .qsa_sm75_paged import graph_verify_available
++
++        graph_verify = graph_verify_available(q.device, k_cache, v_cache)
++        if graph_verify:
++            num_splits = _SM75_VERIFY_SPLITS
++
+     out_lse = None
+     if return_lse:
+         out_lse = torch.empty(
+@@ -799,13 +831,12 @@
+ 
+     use_wmma = False
+     if (
+-        use_prefill_config
++        (graph_verify or (use_prefill_config and not torch.cuda.is_current_stream_capturing()))
+         and os.environ.get("VLLM_SM75_QSA_ATTN_CUDA") == "1"
+         and _is_sm75()
+         and q.dtype == torch.float16
+         and head_dim == 256
+         and group_size <= 8
+-        and not torch.cuda.is_current_stream_capturing()
+     ):
+         from .qsa_sm75_paged import launch_paged_wmma
+ 
+@@ -813,6 +844,7 @@
+             q, k_cache, v_cache, logical_indices, block_table, token_to_req,
+             partial_output, partial_lse, out, output_gate_view,
+             softmax_scale, output_scale, num_splits, return_lse,
++            graph_verify=graph_verify,
+         )
+     if not use_wmma:
+         partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+@@ -1161,6 +1193,7 @@
+         load_rope_positions = False
+     else:
+         load_rope_positions = True
++    import wide
+     _compress_qsa_groups_kernel[(rows,)](
+         raw_keys,
+         raw_positions,
+@@ -1171,6 +1204,7 @@
+         query_start_loc,
+         logical_positions,
+         compressed_slots,
++        wide.tree if wide.active(rows) else None,
+         pooled,
+         first_positions,
+         raw_keys.stride(0),
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Triton kernels for Qwen4Exp QSA index selection."""
+@@ -227,6 +228,7 @@
+     query_positions_ptr,
+     visible_blocks_ptr,
+     output_ptr,
++    branch,
+     stride_blocks_row,
+     stride_blocks_column,
+     stride_output_row,
+@@ -262,6 +264,11 @@
+         & (tail_offset < COMPRESS_RATIO - 1)
+     )
+     token = tl.where(is_expanded, expanded, tail_start + tail_offset)
++    if branch is not None:
++        base=tl.load(query_positions_ptr)
++        local=token-base
++        physical=tl.load(branch+row*16+local,mask=(local>=0)&(local<=query_position-base),other=-1)
++        token=tl.where(local>=0,tl.where(physical>=0,base+physical,-1),token)
+     valid = (columns < OUTPUT_WIDTH) & (is_expanded | is_tail) & (token >= 0)
+     tl.store(
+         output_ptr + row * stride_output_row + columns * stride_output_column,
+@@ -480,6 +487,10 @@
+     query_end: int,
+ ) -> torch.Tensor:
+     row_tile, column_tile = 256, 4096
++    if os.getenv("HYBRID_TILE") == "1":
++        # Bound the 4-head FP32 score workspace at 16 MiB per tile.
++        rows = min(row_tile, query_end - query_start)
++        column_tile = min(16384, max(4096, (1048576 // rows // 1024) * 1024))
+     num_heads, head_dim = q.shape[1:]
+     page_size = k_cache.shape[1]
+     query_base = request_offsets[0]
+@@ -536,11 +547,13 @@
+     assert out.shape == (block_indices.shape[0], output_width + 1)
+     column_block = 256
+     grid = (block_indices.shape[0], triton.cdiv(output_width, column_block))
++    import wide
+     _expand_qsa_indices_kernel[grid](
+         block_indices,
+         query_positions,
+         visible_blocks,
+         out,
++        wide.tree if wide.active(query_positions.numel()) else None,
+         *block_indices.stride(),
+         *out.stride(),
+         BLOCK_TOPK=block_topk,
+@@ -629,6 +642,10 @@
+         from vllm.distributed.parallel_state import get_dcp_group
+ 
+         group = get_dcp_group()
++        if group.world_size == 1 and os.getenv("HYBRID_INDEX") == "1":
++            from vllm.distributed.parallel_state import get_tp_group
++            # Replicated index Q and K. Split only the 8 K7 index rows.
++            group = get_tp_group()
+         if group.world_size == 2:
+             # Indexer keys and queries are replicated across the DCP ranks.
+             dcp = group
+@@ -650,26 +667,37 @@
+         num_requests,
+         triton.cdiv(columns, block_n * tiles_per_program),
+     )
+-    _qsa_mqa_paged_uniform_kernel[grid](
+-        q,
+-        k_cache,
+-        page_table,
+-        visible_blocks,
+-        logits,
+-        *q.stride()[:-1],
+-        *k_cache.stride()[:2],
+-        *page_table.stride()[:-1],
+-        *logits.stride()[:-1],
+-        PAGE_SIZE=k_cache.shape[1],
+-        PAGE_TABLE_WIDTH=page_table.shape[1],
+-        NUM_HEADS=q.shape[1],
+-        HEAD_DIM=q.shape[2],
+-        DECODE_QUERY_LEN=decode_query_len,
+-        BLOCK_N=block_n,
+-        TILES_PER_PROG=tiles_per_program,
+-        STAGES=2,
+-        num_warps=num_warps,
+-    )
++    option = os.getenv('HYBRID_PAGED8','')
++    if option and q.shape==(8,4,128) and q.dtype==torch.float16 and not option.startswith("stock_"):
++        import paged75
++        paged75.apply(q,k_cache,page_table,visible_blocks,logits,option)
++    else:
++        if option.startswith("stock_") and decode_query_len==8:
++            block_n,num_warps,tiles_per_program=map(int,option.split("_")[1:])
++            grid=(num_requests,triton.cdiv(columns,block_n*tiles_per_program))
++        _qsa_mqa_paged_uniform_kernel[grid](
++            q,
++            k_cache,
++            page_table,
++            visible_blocks,
++            logits,
++            *q.stride()[:-1],
++            *k_cache.stride()[:2],
++            *page_table.stride()[:-1],
++            *logits.stride()[:-1],
++            PAGE_SIZE=k_cache.shape[1],
++            PAGE_TABLE_WIDTH=page_table.shape[1],
++            NUM_HEADS=q.shape[1],
++            HEAD_DIM=q.shape[2],
++            DECODE_QUERY_LEN=decode_query_len,
++            BLOCK_N=block_n,
++            TILES_PER_PROG=tiles_per_program,
++            STAGES=2,
++            num_warps=num_warps,
++        )
++    import wide
++    if wide.active(decode_query_len):
++        wide.overlay(q,logits)
+     _topk(
+         logits,
+         visible_blocks,
+@@ -679,6 +707,12 @@
+         torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
+     )
+ 
++    if os.getenv("HYBRID_SORT")=="canonical" and decode_query_len==8:
++        import canonical
++        canonical.apply(block_indices,visible_blocks)
++    if os.getenv("HYBRID_SORT") in ("all","decode") and decode_query_len==8:
++        # Only the long K7 regime. Preserve position counts and selected blocks.
++        block_indices.copy_(torch.sort(block_indices,dim=-1).values)
+     if dcp is not None:
+         all_indices.copy_(dcp.all_gather(block_indices, dim=0))
+ 
+@@ -714,6 +748,10 @@
+         max_seq_len: Longest context length in the batch this step.
+ 
+     """
++    clock = os.getenv("HYBRID_CLOCK")=="1" and q.shape[0]>=1024
++    if clock:
++        import block_clock
++        block_clock.tick("index")
+     assert token_topk % compress_ratio == 0
+     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
+     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+@@ -730,11 +768,15 @@
+     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+ 
+     budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
+-    logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
+-
+-    topk_workspace = torch.empty(
+-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+-    )
++    scratch = None
++    if os.getenv("HYBRID_SPARE")=="1" and q.shape[0]>=1024:
++        import spare75
++        scratch=spare75.index(budget_bytes,_TOPK_WORKSPACE_BYTES)
++    if scratch is None:
++        logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
++        topk_workspace = torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device)
++    else:
++        logits_workspace,topk_workspace=scratch
+ 
+     shard_start = 0
+     shard_end = rows
+@@ -767,14 +809,24 @@
+         and current_platform.get_device_capability() == (7, 5)
+         and not torch.cuda.is_current_stream_capturing()
+     )
+-    if use_cublas:
++    fused75 = False
++    if use_cublas and os.getenv("HYBRID_FUSED") is not None and rows_per_chunk >= 16:
++        import prefill75
++        fused75 = prefill75.prepare(q,k_cache,page_table,visible_blocks,logits_workspace,shard_start,logits_width)
++        if fused75:
++            rows_per_chunk = rows_per_chunk//16*16
++    if use_cublas and not fused75:
+         # Read batch metadata once per layer, even when logits are row-chunked.
+         request_offsets = query_start_loc.tolist()
+         visible = visible_blocks.tolist()
+     for query_start in range(shard_start, shard_end, rows_per_chunk):
+         query_end = min(query_start + rows_per_chunk, shard_end)
+         query_slice = slice(query_start, query_end)
+-        if use_cublas:
++        if fused75:
++            num_queries = query_end - query_start
++            logits = logits_workspace[:num_queries * logits_width].view(num_queries,logits_width)
++            prefill75.apply(q[query_slice],k_cache,page_table,visible_blocks[query_slice],logits,prefill75.order)
++        elif use_cublas:
+             num_queries = query_end - query_start
+             logits = logits_workspace[:num_queries * logits_width].view(
+                 num_queries, logits_width
+@@ -806,9 +858,20 @@
+             topk_workspace,
+         )
+ 
++        if os.getenv("HYBRID_SORT")=="canonical" and page_table.shape[0]==1:
++            assert max_seq_len<1048576
++            import canonical
++            canonical.apply(block_indices[query_slice],visible_blocks[query_slice],True)
++        if os.getenv("HYBRID_SORT")=="all" and max_seq_len>=16384 and page_table.shape[0]==1:
++            # Each query at these lengths has all 512 slots filled.
++            chunk_indices=block_indices[query_slice]
++            chunk_indices.copy_(torch.sort(chunk_indices,dim=-1).values)
++
+     if group is not None:
+         local_indices = block_indices[shard_start:shard_end]
+         block_indices.copy_(group.all_gather(local_indices, dim=0))
++    if clock:
++        block_clock.tick("selected")
+ 
+ 
+ __all__ = [
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_sm75_paged.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_sm75_paged.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ """Dispatch cghgoe's SM75 paged QSA kernel from GitHub issue #279."""
+ 
+@@ -30,6 +31,30 @@
+     return bits.view(torch.float16).to(device)
+ 
+ 
++# Keep the module and device LUT alive for the lifetime of every captured graph.
++_graph_resources = {}
++
++
++def prepare_graph_verify(device: torch.device) -> None:
++    if device not in _graph_resources:
++        extension = _load_extension()
++        if extension is not None:
++            _graph_resources[device] = (extension, _fp8_lut(device, False))
++
++
++def _aligned_caches(key_cache, value_cache) -> bool:
++    for cache in (key_cache, value_cache):
++        if cache.data_ptr() % 16 or any(
++            stride * cache.element_size() % 16 for stride in cache.stride()[:3]
++        ):
++            return False
++    return True
++
++
++def graph_verify_available(device, key_cache, value_cache) -> bool:
++    return device in _graph_resources and _aligned_caches(key_cache, value_cache)
++
++
+ def launch_paged_wmma(
+     query,
+     key_cache,
+@@ -45,28 +70,41 @@
+     output_scale,
+     num_splits,
+     return_lse,
++    *,
++    graph_verify=False,
+ ):
+     if key_cache.dtype not in (torch.uint8, torch.float16):
+         return False
+     if num_splits > (indices.shape[1] - 1 + 31) // 32:
+         return False
+-    for cache in (key_cache, value_cache):
+-        if cache.data_ptr() % 16 or any(
+-            stride * cache.element_size() % 16 for stride in cache.stride()[:3]
+-        ):
++    if not _aligned_caches(key_cache, value_cache):
++        return False
++    if graph_verify:
++        resources = _graph_resources.get(query.device)
++        if resources is None:
+             return False
+-    extension = _load_extension()
+-    if extension is None:
+-        return False
+-    lut = (
+-        _fp8_lut(query.device, key_cache.shape[-1] == 144)
+-        if key_cache.dtype == torch.uint8
+-        else query.new_empty(0)
+-    )
++        extension, lut = resources
++        if torch.cuda.is_current_stream_capturing():
++            print("Q4 captured FP8 WMMA K7 splits", num_splits, flush=True)
++    else:
++        extension = _load_extension()
++        if extension is None:
++            return False
++        lut = (
++            _fp8_lut(query.device, key_cache.shape[-1] == 144)
++            if key_cache.dtype == torch.uint8
++            else query.new_empty(0)
++        )
++    if graph_verify and __import__("os").getenv("HYBRID_COOP") == "1":
++        import coop75
++        coop75.dispatch(query, key_cache, value_cache, indices, block_table,
++                        partial_output, partial_lse, softmax_scale, output_scale)
++        return True
+     extension.qsa_attn_wmma_launch(
+         query, key_cache, value_cache, indices, block_table, token_to_req,
+         partial_output, partial_lse, output, output_gate, softmax_scale,
+         output_scale, num_splits, return_lse, lut,
+     )
+-    logger.info_once("Using SM75 WMMA paged QSA prefill")
++    if not graph_verify:
++        logger.info_once("Using SM75 WMMA paged QSA prefill")
+     return True
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NVIDIA QSA owner with Triton kernels."""
+@@ -619,7 +620,7 @@
+         )
+         self.rotary_emb = get_rope(
+             head_size=self.head_dim,
+-            max_position=config.max_position_embeddings,
++            max_position=_q4_window_positions(vllm_config, config),
+             rope_parameters=config.rope_parameters,
+             mrope_positions_factor=mrope_positions_factor(vllm_config),
+         )
+@@ -743,6 +744,15 @@
+     def process_weights_after_loading(self) -> None:
+         self._k_scale_float = self._k_scale.item()
+         self._v_scale_float = self._v_scale.item()
++        if (
++            os.environ.get("VLLM_SM75_QSA_GRAPH_VERIFY") == "1"
++            and os.environ.get("VLLM_SM75_QSA_ATTN_CUDA") == "1"
++            and current_platform.get_device_capability() == (7, 5)
++            and self.kv_cache_torch_dtype == torch.uint8
++        ):
++            from .ops.qsa_sm75_paged import prepare_graph_verify
++
++            prepare_graph_verify(torch.device("cuda", torch.cuda.current_device()))
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         mapper = None
+@@ -903,3 +913,27 @@
+     "Qwen4ExpQSABackend",
+     "Qwen4ExpQSAImpl",
+ ]
++
++
++def _q4_window_positions(vllm_config, config) -> int:
++    native = config.max_position_embeddings
++    if not vllm_config.additional_config.get("q4_window_rope", False):
++        return native
++    spec = vllm_config.speculative_config
++    target = (spec and spec.target_model_config) or vllm_config.model_config
++    mm = target.multimodal_config
++    rope = config.rope_parameters
++    if (
++        target.architecture not in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
++        or spec is None
++        or spec.method != "dflash"
++        or rope.get("rope_type") != "default"
++        or rope.get("use_fope", False)
++        or (mm is not None and mm.is_multimodal_pruning_enabled())
++        or target.max_model_len <= 0
++    ):
++        return native
++    # Leave at least 8192 extra positions for speculative and padded rows.
++    width = 8192
++    return min(native, ((target.max_model_len + width - 1) // width + 1) * width)
++
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Qwen4Exp weight-free QSA indexer."""
+@@ -274,6 +275,8 @@
+ 
+         raw_metadata, compressed_metadata = metadata
+         num_tokens = raw_metadata.num_actual_tokens
++        import wide
++        tree_verification=wide.active(num_tokens)
+         projected_qk = projected_qk[:num_tokens]
+         positions = positions[..., :num_tokens]
+ 
+@@ -382,11 +385,18 @@
+                 first_positions,
+                 compressed_keys,
+             )
+-            qsa_store_cache_rows(
+-                compressed_key_cache,
+-                compressed_metadata.slot_mapping,
+-                compressed_keys,
+-            )
++            if tree_verification:
++                assert self.compress_ratio==4 and not self.skip_topk
++                wide.candidates(compressed_keys,raw_key_state_cache.kv_cache,raw_metadata.slot_mapping,
++                                compressed_key_cache,compressed_metadata.slot_mapping,
++                                compressed_metadata.logical_positions)
++                wide.paged("kv",attn.kv_cache.transpose(1,2),slot_mapping[:num_tokens])
++            else:
++                qsa_store_cache_rows(
++                    compressed_key_cache,
++                    compressed_metadata.slot_mapping,
++                    compressed_keys,
++                )
+             qsa_store_cache_rows(
+                 raw_key_cache,
+                 raw_metadata.slot_mapping,
+@@ -417,6 +427,10 @@
+         num_decode_tokens = compressed_metadata.num_decode_tokens
+         decode_query_len = compressed_metadata.decode_query_len
+         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
++        query_positions=compressed_metadata.logical_positions[:num_tokens]
++        if tree_verification:
++            query_positions=query_positions[:1]+wide.tree[:,9]
++            visible_blocks=((query_positions+1)//4).to(visible_blocks.dtype)
+         block_indices = torch.empty(
+             num_tokens,
+             self.token_topk // self.compress_ratio,
+@@ -461,7 +475,7 @@
+             )
+         expand_qsa_block_indices(
+             block_indices,
+-            compressed_metadata.logical_positions[:num_tokens],
++            query_positions,
+             visible_blocks,
+             self.compress_ratio,
+             self.token_topk,
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+@@ -1,2 +1,3 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+@@ -44,6 +45,7 @@
+     cu_seqlens,
+     ssm_state_indices,
+     num_accepted_tokens,
++    branch,
+     scale,
+     N: tl.int64,  # num of sequences
+     T: tl.int64,  # num of tokens
+@@ -127,6 +129,14 @@
+         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+ 
+     for i_t in range(0, T):
++        if branch is not None:
++            # Earlier siblings have already written the state of our parent.
++            parent = tl.load(branch+i_t*16+8)
++            if (i_t>0) & (parent != i_t-1):
++                tl.debug_barrier()
++                previous = tl.load(ssm_state_indices+i_n*stride_indices_seq+parent).to(tl.int64)
++                saved = ht + previous*stride_final_state_token + i_hv*V*K + o_v[:,None]*K + o_k[None,:]
++                b_h = tl.load(saved,mask=mask_h,other=0.,volatile=True).to(tl.float32)
+         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+@@ -263,6 +273,12 @@
+     else:
+         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+ 
++    import wide
++    branch = None
++    if wide.active(T) and num_accepted_tokens is not None:
++        assert B==1 and N==1 and inplace_final_state
++        wide.recurrent(initial_state,ssm_state_indices)
++        branch=wide.tree
+     grid = (NK, NV, N * HV)
+     fused_sigmoid_gating_delta_rule_update_kernel[grid](
+         A_log=A_log,
+@@ -280,6 +296,7 @@
+         cu_seqlens=cu_seqlens,
+         ssm_state_indices=ssm_state_indices,
+         num_accepted_tokens=num_accepted_tokens,
++        branch=branch,
+         scale=scale,
+         N=N,
+         T=T,
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NOTE: Coding style guide for this file:
+@@ -18,6 +19,7 @@
+ 
+ import functools
+ import gc
++import os
+ import time
+ from collections.abc import Iterable
+ from contextlib import AbstractContextManager
+@@ -352,6 +354,11 @@
+         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
+         self.sampler: Sampler | None = None
+         self.rejection_sampler: RejectionSampler | None = None
++        self.use_tp_greedy_verify = (
++            os.environ.get("WEICJ_SM75_TP_GREEDY_VERIFY") == "1"
++            and current_platform.is_device_capability(75)
++            and self.parallel_config.tensor_parallel_size == 2
++        )
+         self.batch_sharder: BatchSharder | None = None
+         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+         self.structured_outputs_worker: StructuredOutputsWorker | None = None
+@@ -438,6 +445,33 @@
+         time_after_load = time.perf_counter()
+ 
+         self.model_memory_usage = m.consumed_memory
++        from placement import capture as record_expert_locations
++        record_expert_locations(self.model)
++        if os.getenv("HYBRID_BOOKS")=="1":
++            from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++            selector=self.speculator.model.model.candidate_selector
++            assert selector.tp2_selector and selector.local_rank_width==128
++            selector._q4_pins=[]
++            for attr in ('predecessor_codebook','successor_codebook'):
++                table=getattr(selector,attr)
++                assert table.is_contiguous() and table.is_cuda and table.dtype==torch.float16
++                pin=torch.empty_like(table,device='cpu',pin_memory=True)
++                pin.copy_(table.detach())
++                selector._q4_pins.append(pin)
++                table.data=get_accelerator_view_from_cpu_tensor(pin)
++                table._vllm_is_uva_offloaded=True
++            torch.cuda.empty_cache()
++            print("K7 UVA selector bytes",sum(t.nbytes for t in selector._q4_pins),flush=True)
++        if os.getenv("HYBRID_ROPE"):
++            from rope_ram import move_tables
++            move_tables(self,os.environ["HYBRID_ROPE"])
++        import k7_routes
++        k7_routes.setup(self.model)
++        if os.getenv("HYBRID_TREE")=="1":
++            import wide
++            wide.init()
++        from q4_mem import capture
++        capture(self, "weights", detail=True)
+         logger.info(
+             "Model loading took %s GiB memory and %.6f seconds",
+             format_gib(m.consumed_memory),
+@@ -864,6 +898,8 @@
+             self.kv_connector = NO_OP_KV_CONNECTOR
+         else:
+             self.kv_caches_by_layer = kv_caches_dict
++            from q4_mem import capture
++            capture(self, "kv")
+             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+ 
+             # AuxOutput connector requires resolved kv_cache_config.
+@@ -1220,6 +1256,9 @@
+             elapsed_time,
+             cuda_graph_size / (1 << 30),
+         )
++        if not profile_only:
++            from q4_mem import capture
++            capture(self, "graphs", detail=True)
+         return cuda_graph_size
+ 
+     @torch.inference_mode()
+@@ -1708,6 +1747,31 @@
+         input_batch: InputBatch,
+         grammar_output: GrammarOutput | None,
+     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
++        if os.getenv("HYBRID_BORROW") == "1":
++            import k7_routes
++            if k7_routes.borrow is not None and k7_routes.borrow.active:
++                # Only in the no-logit, no-proposal chunks of this single-stream experiment.
++                assert grammar_output is None and self.batch_sharder is None
++                k7_routes.borrow.discard(input_batch)
++                zero = input_batch.seq_lens.new_zeros(1)
++                out = SamplerOutput(zero.view(1, 1).to(torch.int64), None, None, zero, zero.clone())
++                return out, out.num_sampled, out.num_rejected
++        if (
++            self.use_tp_greedy_verify
++            and self.batch_sharder is None
++            and grammar_output is None
++            and getattr(self.speculator, "_speculator_name", None) == "DFlash2"
++            and self.rejection_sampler is not None
++            and self.rejection_sampler.supports_greedy_ids(input_batch)
++            and hasattr(self.model, "compute_greedy_token_ids")
++        ):
++            logger.info_once("SM75 TP2 DFlash2: greedy verification with sharded argmax")
++            target_ids = self.model.compute_greedy_token_ids(
++                hidden_states[input_batch.logits_indices]
++            )
++            result = self.rejection_sampler.verify_greedy_ids(target_ids, input_batch)
++            return result, result.num_sampled, result.num_rejected
++
+         shard_metadata = None
+         global_input_batch = input_batch
+         if self.batch_sharder is not None:
+@@ -1837,6 +1901,14 @@
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
+         if not dummy_run:
++            if getattr(self, "_q4_seen_ar", False) and scheduler_output.total_num_scheduled_tokens == 8:
++                from q4_mem import poll_exchange
++                poll_exchange(self)
++            if scheduler_output.scheduled_new_reqs or scheduler_output.finished_req_ids:
++                from q4_mem import capture
++                capture(self, "begin" if scheduler_output.scheduled_new_reqs else "end")
++            import k7_routes
++            k7_routes.begin(scheduler_output)
+             self.draft_tokens_handler.begin_step(scheduler_output)
+             # Update the request states.
+             self.update_pp_decode_requests()
+@@ -2174,6 +2246,11 @@
+                     # Eager (NONE): call the raw model directly.
+                     model_output = self.model(**model_inputs)
+ 
++        if not dummy_run:
++            if os.getenv("HYBRID_RING")=="1" and k7_routes.tag is not None and num_toks==k7_routes.CHUNK:
++                import history_k7
++                history_k7.feed(input_batch.input_ids,num_toks)
++            k7_routes.end(batch_desc.num_tokens, batch_desc.cg_mode == CUDAGraphMode.FULL, num_toks)
+         self.kv_connector.finish_forward()
+ 
+         if self.is_last_pp_rank:
+@@ -2241,6 +2318,10 @@
+         ec_connector_output = self.execute_model_state.ec_connector_output
+         cudagraph_stats = self.execute_model_state.cudagraph_stats
+         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
++        if os.getenv("HYBRID_BORROW") == "1":
++            import k7_routes
++            if k7_routes.borrow is not None and k7_routes.borrow.active:
++                assert num_spec_tokens == 0, "LM projection is required for proposed drafts"
+         self.execute_model_state = None
+ 
+         if not self.is_last_pp_rank:
+@@ -2279,6 +2360,10 @@
+             hidden_states, input_batch, grammar_output
+         )
+ 
++        if os.getenv("HYBRID_TREE")=="1" and input_batch.num_draft_tokens:
++            import wide
++            draft_hidden_states=wide.gather(draft_hidden_states)
++            aux_hidden_states=wide.gather(aux_hidden_states)
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+             self.pp_handler.broadcast(
+@@ -2358,6 +2443,9 @@
+         # ensuring that `copy_event` is recorded before calling postprocess.
+         # This sequencing may slightly reduce latency as async D2H copy does not
+         # need to wait for the postprocess to finish.
++        if os.getenv("HYBRID_LATTICE") == "1" and input_batch.num_draft_tokens == 7:
++            import lattice
++            lattice.record(sampler_output.sampled_token_ids,num_sampled)
+         self.postprocess_sampled(
+             input_batch.idx_mapping,
+             sampler_output.sampled_token_ids,
+@@ -2398,6 +2486,11 @@
+                 )
+             if num_spec_tokens < self.num_speculative_steps:
+                 draft_tokens[:, num_spec_tokens:] = -1
++            if os.getenv("HYBRID_SUFFIX","0") != "0" and num_spec_tokens == 7:
++                import k7_routes
++                if k7_routes.tag is not None:
++                    import history_k7
++                    history_k7.predict(draft_tokens, sampler_output.sampled_token_ids, num_sampled)
+             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.record_confidences(
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -222,6 +223,12 @@
+             self._aux_staging = self._aux_staging.float()
+         draft_config = self.draft_model_config.hf_config.dflash_config
+         self.top_k = int(draft_config[self._candidate_top_k_key])
++        import os
++        self.top_k = int(os.getenv("HYBRID_KTOP",str(self.top_k)))
++        assert self.top_k in (16,24,32)
++        self._edge = float(os.getenv("HYBRID_EDGE","1"))
++        assert 0.5<=self._edge<=1.5
++        print("K7 candidates and pairwise score weight",self.top_k,self._edge,flush=True)
+         self.candidate_sampler = CandidateSampler(
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+@@ -260,6 +267,14 @@
+         )
+         unary_logits = unary_logits.view_as(candidate_ids)
+         scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
++        import os
++        if self._edge != 1.0:
++            # Only changes the distribution/proposal passed to the draft sampler.
++            unary32=unary_logits.float().unsqueeze(-2)
++            scores=torch.lerp(unary32,scores,self._edge)
++        if os.getenv("HYBRID_LATTICE") == "1":
++            import lattice
++            lattice.stage(candidate_ids,unary_logits,scores)
+         self.candidate_sampler.sample(
+             candidate_ids,
+             scores,
+@@ -272,6 +287,9 @@
+             self.draft_logits,
+             self.use_fp64_gumbel,
+         )
++        if os.getenv("HYBRID_TREE")=="1":
++            import wide
++            wide.propose(candidate_ids,scores,self.draft_tokens)
+         if self.enable_adaptive_verification:
+             self._maybe_predict_acceptance(
+                 self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Iterable, Iterator
+@@ -149,6 +150,30 @@
+     return draft_sampled, pos
+ 
+ 
++@triton.jit
++def _verify_greedy_ids_kernel(
++    target_ids_ptr,
++    input_ids_ptr,
++    logits_indices_ptr,
++    sampled_ptr,
++    count_ptr,
++    NUM_ROWS: tl.constexpr,
++    OUTPUT_WIDTH: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    rows = tl.arange(0, BLOCK)
++    target_ids = tl.load(target_ids_ptr + rows, rows < NUM_ROWS, 0)
++    candidate_rows = tl.load(logits_indices_ptr + rows + 1, rows + 1 < NUM_ROWS, 0)
++    candidates = tl.load(input_ids_ptr + candidate_rows, rows + 1 < NUM_ROWS, 0)
++    mismatch = (rows + 1 < NUM_ROWS) & (target_ids != candidates)
++    first_rejection = tl.min(tl.where(mismatch, rows, NUM_ROWS - 1), axis=0)
++    # The target's own token is emitted at the first rejection, or after
++    # the last proposal when the entire batch matches.
++    tl.store(sampled_ptr + rows, tl.where(rows <= first_rejection, target_ids, -1),
++             rows < OUTPUT_WIDTH)
++    tl.store(count_ptr, first_rejection + 1)
++
++
+ class RejectionSampler:
+     def __init__(
+         self,
+@@ -185,6 +210,45 @@
+             assert spec_config.fly_window_size is not None
+             self.fly_window_size = spec_config.fly_window_size
+ 
++    def supports_greedy_ids(self, input_batch: InputBatch) -> bool:
++        rows = input_batch.idx_mapping_np
++        return (
++            input_batch.num_reqs == 1
++            and input_batch.num_draft_tokens > 0
++            and not self.enable_adaptive_verification
++            and self.synthetic_conditional_rates is None
++            and not self.use_block_verification
++            and self.fly_window_size == 0
++            and self.watermark_key is None
++            and not self.sampler.compute_nans
++            and not self.sampler.return_sampling_mask
++            and self.sampler.trace_replay_state is None
++            and self.sampler.sampling_states.temperature.np[rows[0]] == 0.0
++            and not self.sampler.needs_logits_processing[rows[0]]
++            and self.sampler.get_logprobs_dims(rows) is None
++        )
++
++    def verify_greedy_ids(
++        self, target_ids: torch.Tensor, input_batch: InputBatch
++    ) -> SamplerOutput:
++        output_width = self.num_speculative_steps + 1
++        sampled = target_ids.new_empty((1, output_width))
++        counts = torch.empty(1, dtype=torch.int32, device=target_ids.device)
++        import wide
++        if wide.enabled:
++            wide.verify(target_ids,input_batch,sampled,counts)
++        else:
++            _verify_greedy_ids_kernel[(1,)](
++                target_ids, input_batch.input_ids, input_batch.logits_indices,
++                sampled, counts, target_ids.numel(), output_width,
++                triton.next_power_of_2(output_width), num_warps=1,
++            )
++        counts, rejected = get_num_sampled_and_rejected(
++            counts, input_batch.seq_lens, input_batch.cu_num_logits,
++            input_batch.idx_mapping, self.sampler.req_states.prefill_len.gpu,
++        )
++        return SamplerOutput(sampled, None, None, counts, rejected)
++
+     def _get_logprobs_tensors(
+         self,
+         sampled: torch.Tensor,
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1,3 +1,4 @@
++# Modified for the single-request SM75 FP8 TP2 benchmark. See SOURCES.md.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """A GPU worker class."""
+@@ -450,6 +451,17 @@
+     @instrument(span_name="Init device")
+     def init_device(self):
+         if self.device_config.device_type == "cuda":
++            if os.getenv("HYBRID_AFFINITY") == "1":
++                groups = os.environ["Q4_TP_CORES"].split("/")
++                cores = {int(x) for x in groups[self.rank].split(",")}
++                assert cores <= os.sched_getaffinity(0)
++                for tid in os.listdir("/proc/self/task"):
++                    try:
++                        os.sched_setaffinity(int(tid), cores)
++                    except ProcessLookupError:
++                        pass
++                print("Worker pinned", self.rank, os.sched_getaffinity(0), flush=True)
++
+             # This env var set by Ray causes exceptions with graph building.
+             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+             parallel_config = self.parallel_config
