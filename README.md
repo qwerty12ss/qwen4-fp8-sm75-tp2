@@ -4,6 +4,10 @@
 
 **[Репозитории, коммиты и вклад каждого проекта →](SOURCES.md)**
 
+**[Журнал экспериментов с замерами и разбором неудач →](experiments/README.md)**
+
+В журнале собраны [52 опыта FP8](experiments/NIGHT.md), [сравнение движков и квантов](experiments/ENGINES.md), [NVFP4 и обмен между картами](experiments/NVFP4.md) и [18 итоговых пар A/B](experiments/TREE.md). Сводку можно пересчитать без GPU командой `python3 experiments/check.py`.
+
 | Компонент | Что используем |
 |---|---|
 | [weicj/vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive/tree/df0bb7e27527f9bd8116c70306cd67fc677e7bbc) | Базовый образ, SM75, QSA, DFlash2 |
